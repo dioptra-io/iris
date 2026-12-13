@@ -1,8 +1,10 @@
 from uuid import uuid4
 
 import pytest
+from diamond_miner.queries import links_table
 from pych_client.exceptions import ClickHouseException
 
+from iris.commons.clickhouse import measurement_id, staging_prefix
 from iris.commons.test import compress_file
 
 
@@ -55,3 +57,29 @@ async def test_insert_results_invalid(clickhouse, tmp_path):
     )
     with pytest.raises(ClickHouseException):
         await clickhouse.insert_csv(measurement_uuid, agent_uuid, results_file)
+
+
+async def count_rows(clickhouse, table):
+    rows = await clickhouse.call(f"SELECT count() AS count FROM {table}")
+    return int(rows[0]["count"])
+
+
+async def test_insert_links_drops_leftover_staging_table(clickhouse, tmp_path):
+    # A previous attempt failed before the swap of the links table.
+    measurement_uuid = str(uuid4())
+    agent_uuid = str(uuid4())
+    table = links_table(measurement_id(measurement_uuid, agent_uuid))
+    await clickhouse.create_tables(measurement_uuid, agent_uuid, 24, 64, drop=True)
+    leftover = f"{staging_prefix(table)}leftover"
+    await clickhouse.call(f"CREATE TABLE {leftover} AS {table}")
+    await clickhouse.call(
+        f"INSERT INTO {leftover} (probe_protocol, near_ttl) VALUES (1, 1)"
+    )
+    await clickhouse.insert_links(measurement_uuid, agent_uuid)
+    assert await count_rows(clickhouse, table) == 0
+    rows = await clickhouse.call(
+        "SELECT name FROM system.tables WHERE database = currentDatabase() "
+        "AND name = {name:String}",
+        params={"name": leftover},
+    )
+    assert rows == []
