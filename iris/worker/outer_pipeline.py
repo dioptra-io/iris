@@ -106,13 +106,21 @@ async def outer_pipeline(
         logger.info("Maximum number of rounds reached")
         return None
 
-    if next_round.number == 1 and n_probes_to_send == 0:
+    if (
+        next_round.number == 1
+        and n_probes_to_send == 0
+        and previous_round
+        and tool_parameters.max_round >= 2
+    ):
         logger.info("No remaining prefixes to probe at round 1. Going to round 2.")
         next_round = Round(number=2, limit=0, offset=0)
         probes_filepath = working_directory / next_round_key(next_round)
         inner_pipeline_kwargs = {
             **inner_pipeline_kwargs,
+            # The results file was inserted by the first call.
+            "results_filepath": None,
             "probes_filepath": probes_filepath,
+            "next_round": next_round,
         }
         n_probes_to_send = await inner_pipeline_for_tool[tool](**inner_pipeline_kwargs)
 
