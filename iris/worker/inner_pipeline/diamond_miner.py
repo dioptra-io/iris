@@ -111,6 +111,14 @@ async def diamond_miner_inner_pipeline(
                     continue
 
         logger.info("Insert probe counts")
+        # The round may have been computed by a previous attempt of this task.
+        await clickhouse.delete_probes(
+            measurement_uuid,
+            agent_uuid,
+            next_round.number,
+            probe_ttl_geq,
+            probe_ttl_leq,
+        )
         insert_probe_counts(
             client=client,
             measurement_id=measurement_id,
@@ -126,6 +134,14 @@ async def diamond_miner_inner_pipeline(
     else:
         assert previous_round, "round > 1 must have a previous round"
         logger.info("Insert MDA probe counts")
+        # The round may have been computed by a previous attempt of this task.
+        await clickhouse.delete_probes(
+            measurement_uuid,
+            agent_uuid,
+            next_round.number,
+            probe_ttl_geq,
+            probe_ttl_leq,
+        )
         insert_mda_probe_counts(
             client=client,
             measurement_id=measurement_id,

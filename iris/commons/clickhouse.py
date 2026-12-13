@@ -20,13 +20,22 @@ from diamond_miner.queries import (
     StoragePolicy,
     links_table,
     prefixes_table,
+    probes_table,
     results_table,
 )
+from diamond_miner.queries.delete_probes import DeleteProbes
 from diamond_miner.subsets import subsets_for
 from pych_client import AsyncClickHouseClient, ClickHouseClient
 
 from iris.commons.filesplit import split_compressed_file
 from iris.commons.settings import CommonSettings, fault_tolerant
+
+# Number of inserted blocks whose hash is remembered by the results table.
+# An insert of a block already in this window is ignored, so loading the same
+# results file twice (e.g. when a worker task is retried) does not duplicate
+# rows. A block holds about one million rows, and a round inserts much fewer
+# than 10,000 blocks.
+RESULTS_DEDUPLICATION_WINDOW = 10_000
 
 # Seconds to wait for a DROP TABLE of a table we no longer need.
 # See `ClickHouse.drop_table_nowait`.
@@ -110,6 +119,15 @@ class ClickHouse:
             ),
             measurement_id(measurement_uuid, agent_uuid),
         )
+        # Make the insertion of a results file idempotent (see `insert_csv`).
+        # This only changes the table metadata and is a no-op if already set.
+        await self.call(
+            "ALTER TABLE {table:Identifier} MODIFY SETTING "
+            f"non_replicated_deduplication_window = {RESULTS_DEDUPLICATION_WINDOW}",
+            params={
+                "table": results_table(measurement_id(measurement_uuid, agent_uuid))
+            },
+        )
 
     async def drop_tables(self, measurement_uuid: str, agent_uuid: str) -> None:
         self.logger.info("Deleting tables")
@@ -187,7 +205,15 @@ class ClickHouse:
     async def insert_csv(
         self, measurement_uuid: str, agent_uuid: str, csv_filepath: Path
     ) -> None:
-        """Insert CSV file into table."""
+        """
+        Insert CSV file into table.
+
+        This can be called several times with the same file (e.g. when the worker
+        task is retried after a failure): the results table remembers the hashes
+        of the last inserted blocks (see `create_tables`) and ignores the blocks
+        already inserted. The split of the file and the blocks are the same for
+        the same file, and a failed insert keeps only whole blocks.
+        """
         split_dir = csv_filepath.with_suffix(".split")
         split_dir.mkdir(exist_ok=True)
 
@@ -237,3 +263,34 @@ class ClickHouse:
         await self.replace_table(
             prefixes_table(measurement_id_), InsertPrefixes(), measurement_id_
         )
+
+    @fault_tolerant
+    async def delete_probes(
+        self,
+        measurement_uuid: str,
+        agent_uuid: str,
+        round_: int,
+        probe_ttl_geq: int,
+        probe_ttl_leq: int,
+    ) -> None:
+        """
+        Delete the probe counts of a round (and TTL window) from the probes table,
+        if there are any. There are some only if the computation of this round was
+        interrupted and is now done again, so the slow ALTER TABLE ... DELETE
+        mutation runs only in this case.
+        """
+        measurement_id_ = measurement_id(measurement_uuid, agent_uuid)
+        query = DeleteProbes(
+            round_eq=round_, probe_ttl_geq=probe_ttl_geq, probe_ttl_leq=probe_ttl_leq
+        )
+        rows = await self.call(
+            f"SELECT count() AS count FROM {probes_table(measurement_id_)} "
+            f"WHERE {query.filters(UNIVERSE_SUBSET)}"
+        )
+        if int(rows[0]["count"]) > 0:
+            self.logger.warning(
+                "Deleting %s probe counts of round %s inserted by a previous attempt",
+                rows[0]["count"],
+                round_,
+            )
+            await self.execute(query, measurement_id_)
